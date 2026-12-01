@@ -22,7 +22,6 @@ import javax.tools.ToolProvider;
 import java.io.IOException;
 import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -35,32 +34,21 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
-final class SameModuleTrace {
+final class ProjectTrace {
 
     private final Trees trees;
     private final Map<JavaFileObject, List<Long>> errorPositions;
 
-    private SameModuleTrace(Trees trees, Map<JavaFileObject, List<Long>> errorPositions) {
+    private ProjectTrace(Trees trees, Map<JavaFileObject, List<Long>> errorPositions) {
         this.trees = trees;
         this.errorPositions = errorPositions;
     }
 
     /**
-     * 只读分析 Maven 主源码目录，输出匹配的接口入口及调用，未匹配时返回 false。
+     * 只读分析 Maven 项目及其模块，输出匹配的接口入口及调用，未匹配时返回 false。
      */
     static boolean print(Path project, String httpMethod, String route, PrintStream output) throws IOException {
-        if (!Files.isRegularFile(project.resolve("pom.xml"))) {
-            throw new IllegalArgumentException("项目目录缺少 pom.xml：" + project);
-        }
-        Path sourceDirectory = project.resolve("src/main/java");
-        if (!Files.isDirectory(sourceDirectory)) {
-            throw new IllegalArgumentException("找不到 Maven 主源码目录：" + sourceDirectory);
-        }
-        List<Path> sources;
-        try (var paths = Files.walk(sourceDirectory)) {
-            sources = paths.filter(path -> path.toString().endsWith(".java") && Files.isRegularFile(path))
-                    .sorted().toList();
-        }
+        List<Path> sources = MavenSources.collect(project);
         if (sources.isEmpty()) {
             return false;
         }
@@ -88,12 +76,15 @@ final class SameModuleTrace {
             task.analyze();
             Map<JavaFileObject, List<Long>> errorPositions = new HashMap<>();
             for (var diagnostic : diagnostics.getDiagnostics()) {
+                if (diagnostic.getCode().equals("compiler.err.duplicate.class")) {
+                    throw new IOException("聚合项目存在重复类型，无法合并解析：" + diagnostic);
+                }
                 if (diagnostic.getKind() == Diagnostic.Kind.ERROR && diagnostic.getSource() != null) {
                     errorPositions.computeIfAbsent(diagnostic.getSource(), ignored -> new ArrayList<>())
                             .add(diagnostic.getPosition());
                 }
             }
-            var trace = new SameModuleTrace(Trees.instance(task), errorPositions);
+            var trace = new ProjectTrace(Trees.instance(task), errorPositions);
             return trace.printEntries(units, httpMethod, route, output);
         }
     }
@@ -150,7 +141,7 @@ final class SameModuleTrace {
     }
 
     /**
-     * 查找方法体内能定位到当前模块源码实现的直接调用。
+     * 查找方法体内能定位到本次聚合项目源码实现的直接调用。
      */
     private List<Call> callsFrom(TreePath caller) {
         List<Call> calls = new ArrayList<>();

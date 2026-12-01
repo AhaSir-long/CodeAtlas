@@ -21,7 +21,9 @@ public final class CodeAtlasCliChecks {
     public static void main(String[] args) throws Exception {
         Path jar = Path.of(args[0]).toAbsolutePath();
         List<String> checks = args.length == 1
-                ? List.of("same-module", "route-matching", "refresh-read-only") : List.of(args[1]);
+                ? List.of("same-module", "route-matching", "refresh-read-only", "cross-module", "module-errors",
+                        "conflicting-types")
+                : List.of(args[1]);
         for (String check : checks) {
             Path project = Files.createTempDirectory("codeatlas-cli-");
             try {
@@ -30,6 +32,9 @@ public final class CodeAtlasCliChecks {
                     case "same-module" -> tracesSameModuleCall(jar, project, packageDirectory);
                     case "route-matching" -> matchesEachEntryForMethod(jar, project, packageDirectory);
                     case "refresh-read-only" -> refreshesWithoutChangingProject(jar, project, packageDirectory);
+                    case "cross-module" -> tracesAcrossModules(jar, project);
+                    case "module-errors" -> rejectsInvalidModules(jar, project);
+                    case "conflicting-types" -> rejectsConflictingTypes(jar, project);
                     default -> throw new IllegalArgumentException("未知验收用例 " + check);
                 }
                 System.out.println("PASS " + check);
@@ -40,6 +45,163 @@ public final class CodeAtlasCliChecks {
                     }
                 }
             }
+        }
+    }
+
+    /**
+     * 从聚合项目的入口跨两个业务模块追踪，核对同名重载的签名、层级和位置。
+     */
+    private static void tracesAcrossModules(Path jar, Path project) throws Exception {
+        Files.writeString(project.resolve("pom.xml"), """
+                <project xmlns="http://maven.apache.org/POM/4.0.0">
+                    <modelVersion>4.0.0</modelVersion>
+                    <groupId>sample</groupId><artifactId>parent</artifactId><version>1.0</version>
+                    <packaging>pom</packaging>
+                    <modules><module>web</module><module>business</module></modules>
+                </project>
+                """);
+        Path web = Files.createDirectories(project.resolve("web"));
+        Path controller = createMavenModule(web, "web", "service").resolve("PatientController.java");
+        Files.writeString(controller, """
+                package sample;
+                import org.springframework.web.bind.annotation.RestController;
+                import org.springframework.web.bind.annotation.GetMapping;
+                @RestController
+                public class PatientController {
+                    private final PatientService service = new PatientService();
+                    @GetMapping("/patients/{id}")
+                    public String find(String id) { return service.find(id); }
+                }
+                """);
+        Path business = Files.createDirectories(project.resolve("business"));
+        Files.writeString(business.resolve("pom.xml"), """
+                <project xmlns="http://maven.apache.org/POM/4.0.0">
+                    <modelVersion>4.0.0</modelVersion>
+                    <groupId>sample</groupId><artifactId>business</artifactId><version>1.0</version>
+                    <packaging>pom</packaging>
+                    <modules><module>service</module><module>store/pom.xml</module></modules>
+                </project>
+                """);
+        Path serviceModule = Files.createDirectories(business.resolve("service"));
+        Path service = createMavenModule(serviceModule, "service", "store").resolve("PatientService.java");
+        Files.writeString(service, """
+                package sample;
+                public class PatientService {
+                    private final PatientStore store = new PatientStore();
+                    public String find(int id) { return "wrong overload"; }
+                    public String find(String id) { return store.load(id); }
+                }
+                """);
+        Path storeModule = Files.createDirectories(business.resolve("store"));
+        Path store = createMavenModule(storeModule, "store", null).resolve("PatientStore.java");
+        Files.writeString(store, """
+                package sample;
+                public class PatientStore {
+                    public String load(Object id) { return "wrong overload"; }
+                    public String load(String id) { return id; }
+                }
+                """);
+        Path unrelated = Files.createDirectories(project.resolve("unlisted/src/main/java/sample"));
+        Files.writeString(unrelated.resolve("Broken.java"), "invalid Java must not be scanned");
+        Map<String, String> before = snapshot(project);
+
+        String output = query(jar, project, "GET", "/patients/{id}");
+        requireEntryCount(output, 1);
+        requireLine(output, "接口入口", "sample.PatientController#find(java.lang.String)", controller + ":7");
+        requireLine(output, "  已解析关系", "sample.PatientService#find(java.lang.String)", service + ":5");
+        requireLine(output, "    已解析关系", "sample.PatientStore#load(java.lang.String)", store + ":4");
+        requireLine(output, "  已解析关系", "sample.PatientService#find(java.lang.String)", "调用处 " + controller + ":8");
+        requireLine(output, "    已解析关系", "sample.PatientStore#load(java.lang.String)", "调用处 " + service + ":5");
+        if (output.contains("#find(int)") || output.contains("#load(java.lang.Object)")) {
+            throw new AssertionError("输出包含未匹配的重载方法" + System.lineSeparator() + output);
+        }
+        if (!before.equals(snapshot(project))) {
+            throw new AssertionError("跨模块分析修改了目标项目内容");
+        }
+        String updatedController = Files.readString(controller).replace("service.find(id)", "service.find(1)");
+        Files.writeString(controller, updatedController);
+        Map<String, String> updated = snapshot(project);
+        String numericOutput = query(jar, project, "GET", "/patients/{id}");
+        requireLine(numericOutput, "  已解析关系", "sample.PatientService#find(int)", service + ":4");
+        if (numericOutput.contains("PatientService#find(java.lang.String)")) {
+            throw new AssertionError("整数参数错误地匹配到了字符串重载" + System.lineSeparator() + numericOutput);
+        }
+        if (!updated.equals(snapshot(project))) {
+            throw new AssertionError("跨模块分析修改了目标项目内容");
+        }
+
+        Files.writeString(service, Files.readString(service).replace("int id", "Integer id"));
+        Files.writeString(controller, updatedController.replace("service.find(1)", "service.find(null)"));
+        String ambiguousOutput = query(jar, project, "GET", "/patients/{id}");
+        requireEntryCount(ambiguousOutput, 1);
+        if (ambiguousOutput.contains("PatientService#find(")) {
+            throw new AssertionError("歧义调用被错误地标为已解析关系" + System.lineSeparator() + ambiguousOutput);
+        }
+    }
+
+    /**
+     * 聚合的两个模块包含同一个全限定类型名时，应明确提示无法合并解析。
+     */
+    private static void rejectsConflictingTypes(Path jar, Path project) throws Exception {
+        Files.writeString(project.resolve("pom.xml"), """
+                <project><modules><module>one</module><module>two</module></modules></project>
+                """);
+        for (String name : List.of("one", "two")) {
+            Path module = Files.createDirectories(project.resolve(name));
+            Path source = createMavenModule(module, name, null).resolve("Duplicate.java");
+            Files.writeString(source, "package sample; public class Duplicate {}");
+        }
+        CommandResult result = invoke(jar, project, "GET", "/patients/{id}");
+        if (result.exitCode() == 0 || !result.output().contains("重复类型")) {
+            throw new AssertionError("全限定类型名冲突应明确失败 " + result);
+        }
+    }
+
+    /**
+     * 创建带实际模块坐标及可选内部依赖的 Maven 子模块。
+     */
+    private static Path createMavenModule(Path project, String artifactId, String dependency) throws IOException {
+        String dependencyXml = dependency == null ? "" : """
+                <dependencies><dependency>
+                    <groupId>sample</groupId><artifactId>%s</artifactId><version>1.0</version>
+                </dependency></dependencies>
+                """.formatted(dependency);
+        Files.writeString(project.resolve("pom.xml"), """
+                <project xmlns="http://maven.apache.org/POM/4.0.0">
+                    <modelVersion>4.0.0</modelVersion>
+                    <groupId>sample</groupId><artifactId>%s</artifactId><version>1.0</version>
+                    %s
+                </project>
+                """.formatted(artifactId, dependencyXml));
+        return Files.createDirectories(project.resolve("src/main/java/sample"));
+    }
+
+    /**
+     * 已声明模块缺失或 POM 包含外部实体时，CLI 应明确失败并保持目标项目内容只读。
+     */
+    private static void rejectsInvalidModules(Path jar, Path project) throws Exception {
+        Files.writeString(project.resolve("pom.xml"), """
+                <project><modules><module>missing-module</module></modules></project>
+                """);
+        Map<String, String> before = snapshot(project);
+        CommandResult missing = invoke(jar, project, "GET", "/patients/{id}");
+        if (missing.exitCode() == 0 || !missing.output().contains("missing-module")) {
+            throw new AssertionError("已声明模块缺失应明确失败 " + missing);
+        }
+        if (!before.equals(snapshot(project))) {
+            throw new AssertionError("导入失败修改了项目内容");
+        }
+
+        Path secret = project.resolve("local-entity.txt");
+        Files.writeString(secret, "codeatlas-entity-must-not-be-read");
+        Files.writeString(project.resolve("pom.xml"), """
+                <!DOCTYPE project [<!ENTITY local SYSTEM "%s">]>
+                <project><modules><module>&local;</module></modules></project>
+                """.formatted(secret.toUri()));
+        CommandResult entity = invoke(jar, project, "GET", "/patients/{id}");
+        if (entity.exitCode() == 0 || !entity.output().contains("DOCTYPE")
+                || entity.output().contains("codeatlas-entity-must-not-be-read")) {
+            throw new AssertionError("POM 外部实体应在读取前被拒绝 " + entity);
         }
     }
 
@@ -208,15 +370,24 @@ public final class CodeAtlasCliChecks {
      */
     private static String query(Path jar, Path project, String httpMethod, String route)
             throws IOException, InterruptedException {
+        CommandResult result = invoke(jar, project, httpMethod, route);
+        if (result.exitCode() != 0) {
+            throw new AssertionError("CLI 退出码 " + result.exitCode() + System.lineSeparator() + result.output());
+        }
+        return result.output();
+    }
+
+    /**
+     * 从进程边界读取 CLI 输出和退出码，供成功与失败场景共同核对。
+     */
+    private static CommandResult invoke(Path jar, Path project, String httpMethod, String route)
+            throws IOException, InterruptedException {
         Path java = Path.of(System.getProperty("java.home"), "bin", "java");
         Process process = new ProcessBuilder(java.toString(), "-Dfile.encoding=UTF-8", "-jar",
                 jar.toString(), project.toString(), httpMethod, route).redirectErrorStream(true).start();
         String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
         int exitCode = process.waitFor();
-        if (exitCode != 0) {
-            throw new AssertionError("CLI 退出码 " + exitCode + System.lineSeparator() + output);
-        }
-        return output;
+        return new CommandResult(exitCode, output);
     }
 
     /**
@@ -228,5 +399,8 @@ public final class CodeAtlasCliChecks {
             throw new AssertionError("找不到 " + prefix + " " + method + " " + location
                     + System.lineSeparator() + output);
         }
+    }
+
+    private record CommandResult(int exitCode, String output) {
     }
 }

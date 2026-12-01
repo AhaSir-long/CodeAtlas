@@ -19,7 +19,7 @@ public final class CodeAtlasCli {
     }
 
     /**
-     * 校验查询参数并输出接口入口的同模块业务调用。
+     * 校验查询参数并输出接口入口在 Maven 项目内的业务调用。
      */
     private static int run(String[] args) {
         if (args.length == 1 && args[0].equals("--help")) {
@@ -38,7 +38,7 @@ public final class CodeAtlasCli {
             if (!SpringMvcRoutes.HTTP_METHODS.contains(httpMethod) || !route.startsWith("/")) {
                 throw new IllegalArgumentException("请输入有效的 HTTP 方法和以 / 开头的路由模板。");
             }
-            if (!SameModuleTrace.print(project, httpMethod, route, System.out)) {
+            if (!ProjectTrace.print(project, httpMethod, route, System.out)) {
                 System.out.printf("未找到接口入口 %s %s%n", httpMethod, route);
             }
             return 0;
