@@ -38,16 +38,19 @@ final class ProjectTrace {
 
     private final Trees trees;
     private final Map<JavaFileObject, List<Long>> errorPositions;
+    private final int maxDepth;
 
-    private ProjectTrace(Trees trees, Map<JavaFileObject, List<Long>> errorPositions) {
+    private ProjectTrace(Trees trees, Map<JavaFileObject, List<Long>> errorPositions, int maxDepth) {
         this.trees = trees;
         this.errorPositions = errorPositions;
+        this.maxDepth = maxDepth;
     }
 
     /**
-     * 只读分析 Maven 项目及其模块，输出匹配的接口入口及调用，未匹配时返回 false。
+     * 只读分析 Maven 项目及其模块，按深度上限输出匹配的接口入口及调用，未匹配时返回 false。
      */
-    static boolean print(Path project, String httpMethod, String route, PrintStream output) throws IOException {
+    static boolean print(Path project, String httpMethod, String route, int maxDepth, PrintStream output)
+            throws IOException {
         List<Path> sources = MavenSources.collect(project);
         if (sources.isEmpty()) {
             return false;
@@ -84,7 +87,7 @@ final class ProjectTrace {
                             .add(diagnostic.getPosition());
                 }
             }
-            var trace = new ProjectTrace(Trees.instance(task), errorPositions);
+            var trace = new ProjectTrace(Trees.instance(task), errorPositions, maxDepth);
             return trace.printEntries(units, httpMethod, route, output);
         }
     }
@@ -117,7 +120,7 @@ final class ProjectTrace {
     }
 
     /**
-     * 沿已解析关系递进，避免在当前分支重复展开循环中的同一个方法。
+     * 沿已解析关系递进，在当前分支限制深度并避免重复展开循环中的方法。
      */
     private void printCalls(TreePath entry, PrintStream output) {
         Deque<Frame> frames = new ArrayDeque<>();
@@ -131,10 +134,17 @@ final class ProjectTrace {
                 continue;
             }
             Call call = frame.calls().next();
+            int depth = frames.size();
+            String indent = "  ".repeat(depth);
+            if (depth > maxDepth) {
+                output.printf("%s追踪停止 达到最大追踪深度 %d  调用处 %s%n", indent, maxDepth, call.location());
+                continue;
+            }
             TreePath target = call.target();
-            output.printf("%s已解析关系 %s  %s  调用处 %s%n", "  ".repeat(frames.size()), methodName(target),
-                    sourceLocation(target), call.location());
-            if (currentBranch.add(target.getLeaf())) {
+            boolean cycle = !currentBranch.add(target.getLeaf());
+            output.printf("%s已解析关系 %s  %s  调用处 %s%s%n", indent, methodName(target),
+                    sourceLocation(target), call.location(), cycle ? "  追踪停止 检测到循环" : "");
+            if (!cycle) {
                 frames.push(new Frame(target, callsFrom(target).iterator()));
             }
         }

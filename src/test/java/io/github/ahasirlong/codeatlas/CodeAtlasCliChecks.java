@@ -4,6 +4,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
@@ -22,7 +23,7 @@ public final class CodeAtlasCliChecks {
         Path jar = Path.of(args[0]).toAbsolutePath();
         List<String> checks = args.length == 1
                 ? List.of("same-module", "route-matching", "refresh-read-only", "cross-module", "module-errors",
-                        "conflicting-types")
+                        "conflicting-types", "depth-limit", "cycle-stop")
                 : List.of(args[1]);
         for (String check : checks) {
             Path project = Files.createTempDirectory("codeatlas-cli-");
@@ -35,6 +36,8 @@ public final class CodeAtlasCliChecks {
                     case "cross-module" -> tracesAcrossModules(jar, project);
                     case "module-errors" -> rejectsInvalidModules(jar, project);
                     case "conflicting-types" -> rejectsConflictingTypes(jar, project);
+                    case "depth-limit" -> stopsAtDepthLimit(jar, project, packageDirectory);
+                    case "cycle-stop" -> stopsAtCycle(jar, project, packageDirectory);
                     default -> throw new IllegalArgumentException("未知验收用例 " + check);
                 }
                 System.out.println("PASS " + check);
@@ -45,6 +48,101 @@ public final class CodeAtlasCliChecks {
                     }
                 }
             }
+        }
+    }
+
+    /**
+     * 校验深度按分支计算，并以超出上限的调用处作为停止位置。
+     */
+    private static void stopsAtDepthLimit(Path jar, Path project, Path packageDirectory) throws Exception {
+        Path controller = packageDirectory.resolve("DepthController.java");
+        Files.writeString(controller, """
+                package sample;
+                import org.springframework.web.bind.annotation.RestController;
+                import org.springframework.web.bind.annotation.GetMapping;
+                @RestController
+                class DepthController {
+                    @GetMapping("/depth")
+                    String entry() {
+                        return branch()
+                                + leaf();
+                    }
+                    String branch() {
+                        return leaf();
+                    }
+                    String leaf() { return "leaf"; }
+                }
+                """);
+
+        String limited = query(jar, project, "GET", "/depth", "--max-depth", "1");
+        requireEntryCount(limited, 1);
+        requireLine(limited, "  已解析关系", "DepthController#branch()", controller + ":11");
+        requireLine(limited, "    追踪停止", "达到最大追踪深度 1", "调用处 " + controller + ":12");
+        requireLine(limited, "  已解析关系", "DepthController#leaf()", "调用处 " + controller + ":9");
+        if (limited.contains("    已解析关系")) {
+            throw new AssertionError("上限后的调用被展开" + System.lineSeparator() + limited);
+        }
+
+        String exact = query(jar, project, "GET", "/depth", "--max-depth", "2");
+        requireLine(exact, "    已解析关系", "DepthController#leaf()", "调用处 " + controller + ":12");
+        if (exact.contains("追踪停止")) {
+            throw new AssertionError("自然结束的分支被标成停止" + System.lineSeparator() + exact);
+        }
+
+        String entryOnly = query(jar, project, "GET", "/depth", "--max-depth", "0");
+        requireEntryCount(entryOnly, 1);
+        requireLine(entryOnly, "  追踪停止", "达到最大追踪深度 0", "调用处 " + controller + ":8");
+        if (entryOnly.contains("已解析关系")) {
+            throw new AssertionError("零深度应只展示入口和停止位置" + System.lineSeparator() + entryOnly);
+        }
+
+        for (String value : List.of("-1", "abc", "2147483648")) {
+            CommandResult invalid = invoke(jar, project, "GET", "/depth", "--max-depth", value);
+            if (invalid.exitCode() == 0 || !invalid.output().contains("--max-depth")
+                    || !invalid.output().contains("整数")) {
+                throw new AssertionError("无效深度参数应明确失败 " + invalid);
+            }
+        }
+    }
+
+    /**
+     * 循环回边应标明原因，循环之外的同级和外层分支仍能显示。
+     */
+    private static void stopsAtCycle(Path jar, Path project, Path packageDirectory) throws Exception {
+        Path controller = packageDirectory.resolve("CycleController.java");
+        Files.writeString(controller, """
+                package sample;
+                import org.springframework.web.bind.annotation.RestController;
+                import org.springframework.web.bind.annotation.GetMapping;
+                @RestController
+                class CycleController {
+                    @GetMapping("/cycle")
+                    String entry() { return first() + tail(); }
+                    String first() {
+                        return second() + tail();
+                    }
+                    String second() {
+                        return first();
+                    }
+                    String tail() { return "tail"; }
+                }
+                """);
+
+        String output = query(jar, project, "GET", "/cycle");
+        requireEntryCount(output, 1);
+        requireLine(output, "      已解析关系", "CycleController#first()",
+                "调用处 " + controller + ":12  追踪停止 检测到循环");
+        requireLine(output, "    已解析关系", "CycleController#tail()", "调用处 " + controller + ":9");
+        requireLine(output, "  已解析关系", "CycleController#tail()", "调用处 " + controller + ":7");
+        if (output.contains("        已解析关系")) {
+            throw new AssertionError("循环回边被继续展开" + System.lineSeparator() + output);
+        }
+
+        String limited = query(jar, project, "GET", "/cycle", "--max-depth", "2");
+        requireLine(limited, "      追踪停止", "达到最大追踪深度 2", "调用处 " + controller + ":12");
+        requireLine(limited, "  已解析关系", "CycleController#tail()", "调用处 " + controller + ":7");
+        if (limited.contains("检测到循环")) {
+            throw new AssertionError("未展开的调用应显示深度上限" + System.lineSeparator() + limited);
         }
     }
 
@@ -368,9 +466,9 @@ public final class CodeAtlasCliChecks {
     /**
      * 通过正常的 JAR 入口执行一次查询并读取结果。
      */
-    private static String query(Path jar, Path project, String httpMethod, String route)
+    private static String query(Path jar, Path project, String httpMethod, String route, String... options)
             throws IOException, InterruptedException {
-        CommandResult result = invoke(jar, project, httpMethod, route);
+        CommandResult result = invoke(jar, project, httpMethod, route, options);
         if (result.exitCode() != 0) {
             throw new AssertionError("CLI 退出码 " + result.exitCode() + System.lineSeparator() + result.output());
         }
@@ -380,11 +478,13 @@ public final class CodeAtlasCliChecks {
     /**
      * 从进程边界读取 CLI 输出和退出码，供成功与失败场景共同核对。
      */
-    private static CommandResult invoke(Path jar, Path project, String httpMethod, String route)
+    private static CommandResult invoke(Path jar, Path project, String httpMethod, String route, String... options)
             throws IOException, InterruptedException {
         Path java = Path.of(System.getProperty("java.home"), "bin", "java");
-        Process process = new ProcessBuilder(java.toString(), "-Dfile.encoding=UTF-8", "-jar",
-                jar.toString(), project.toString(), httpMethod, route).redirectErrorStream(true).start();
+        var command = new ArrayList<>(List.of(java.toString(), "-Dfile.encoding=UTF-8", "-jar",
+                jar.toString(), project.toString(), httpMethod, route));
+        command.addAll(List.of(options));
+        Process process = new ProcessBuilder(command).redirectErrorStream(true).start();
         String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
         int exitCode = process.waitFor();
         return new CommandResult(exitCode, output);

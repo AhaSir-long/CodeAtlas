@@ -11,6 +11,8 @@ mvn package
 java -jar target/codeatlas-0.1.0-SNAPSHOT.jar 'C:/projects/patients' GET '/patients/{id}'
 ```
 
+在路由模板后加 `--max-depth N` 可限制展开的调用层数。接口入口计为第 0 层，`--max-depth 2` 展示入口及其后的两层调用。省略参数时不限深度。遇到循环或下一层超出上限时，CLI 在当前分支标出停止原因和调用位置，其余分支继续显示。
+
 每次命令重新读取当前工作区。分析使用 JDK 编译器的源码模型，在本机只读执行，注解处理器处于关闭状态。
 
 当前支持 Spring MVC 直接声明的映射，以及源码中可确定目标的项目内方法调用。重载按编译器解析的签名定位。候选实现展开、外部依赖解析和 Mapper XML 属于后续工单。项目依赖或生成代码缺失可能限制当前调用结果的覆盖率。
@@ -37,4 +39,4 @@ CLI 验收通过临时 Maven 样例直接运行 JAR。使用以下命令完成�
 java -Dfile.encoding=UTF-8 -cp target/test-classes io.github.ahasirlong.codeatlas.CodeAtlasCliChecks target/codeatlas-0.1.0-SNAPSHOT.jar
 ```
 
-这些验收由独立入口执行，Maven 的 `test` 阶段仅负责编译验收代码。验收覆盖路由匹配、同模块与跨模块调用、重载签名、源码刷新、目标项目只读、模块导入失败和重复类型诊断。
+这些验收由独立入口执行，Maven 的 `test` 阶段仅负责编译验收代码。验收覆盖路由匹配、同模块与跨模块调用、重载签名、源码刷新、目标项目只读、模块导入失败、重复类型诊断以及深度和循环停止。
