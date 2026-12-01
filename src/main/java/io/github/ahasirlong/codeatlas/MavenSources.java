@@ -21,13 +21,14 @@ final class MavenSources {
     }
 
     /**
-     * 按 POM 顶层 modules 声明收集聚合项目的主源码，支持嵌套聚合与相对 POM 路径。
+     * 按 POM 顶层 modules 声明收集聚合项目的主源码与本机编译依赖。
      */
-    static List<Path> collect(Path project) throws IOException {
+    static Project collect(Path project) throws IOException {
         var pending = new ArrayDeque<Path>();
         pending.add(project.resolve("pom.xml"));
         Set<Path> visited = new HashSet<>();
         Set<Path> sources = new HashSet<>();
+        List<Element> projects = new ArrayList<>();
         while (!pending.isEmpty()) {
             Path pom = pending.removeFirst();
             if (!Files.isRegularFile(pom)) {
@@ -37,8 +38,14 @@ final class MavenSources {
             if (!visited.add(pom)) {
                 continue;
             }
-            for (String module : modules(pom)) {
-                Path child = pom.getParent().resolve(module).normalize();
+            Element model = readPom(pom);
+            projects.add(model);
+            for (Element module : children(child(model, "modules"), "module")) {
+                String path = module.getTextContent().trim();
+                if (path.isEmpty() || path.contains("${")) {
+                    throw new IOException("模块路径必须为明确的相对路径：" + pom + " 中的 " + path);
+                }
+                Path child = pom.getParent().resolve(path).normalize();
                 pending.add(Files.isDirectory(child) ? child.resolve("pom.xml") : child);
             }
             Path sourceDirectory = pom.getParent().resolve("src/main/java");
@@ -51,13 +58,13 @@ final class MavenSources {
                 }
             }
         }
-        return sources.stream().sorted().toList();
+        return new Project(sources.stream().sorted().toList(), MavenClasspath.collect(projects));
     }
 
     /**
-     * 只读解析直接声明的模块路径，禁用外部 XML 资源，避免导入触发文件或网络实体加载。
+     * 只读解析 POM，禁用外部 XML 资源，避免导入触发文件或网络实体加载。
      */
-    private static List<String> modules(Path pom) throws IOException {
+    private static Element readPom(Path pom) throws IOException {
         try {
             var factory = DocumentBuilderFactory.newInstance();
             factory.setNamespaceAware(true);
@@ -69,24 +76,36 @@ final class MavenSources {
             if (!"project".equals(root.getLocalName())) {
                 throw new IOException("POM 根元素必须为 project：" + pom);
             }
-            List<String> modules = new ArrayList<>();
-            for (var child = root.getFirstChild(); child != null; child = child.getNextSibling()) {
-                if (!"modules".equals(child.getLocalName())) {
-                    continue;
-                }
-                for (var module = child.getFirstChild(); module != null; module = module.getNextSibling()) {
-                    if ("module".equals(module.getLocalName())) {
-                        String path = module.getTextContent().trim();
-                        if (path.isEmpty() || path.contains("${")) {
-                            throw new IOException("模块路径必须为明确的相对路径：" + pom + " 中的 " + path);
-                        }
-                        modules.add(path);
-                    }
-                }
-            }
-            return modules;
+            return root;
         } catch (ParserConfigurationException | SAXException exception) {
             throw new IOException("无法解析 POM " + pom + "：" + exception.getMessage(), exception);
         }
+    }
+
+    /**
+     * 读取指定名称的直接子元素，避免将 Profile 或插件声明误当作项目配置。
+     */
+    static List<Element> children(Element parent, String name) {
+        List<Element> matches = new ArrayList<>();
+        if (parent != null) {
+            for (var node = parent.getFirstChild(); node != null; node = node.getNextSibling()) {
+                if (node instanceof Element element && name.equals(element.getLocalName())) {
+                    matches.add(element);
+                }
+            }
+        }
+        return matches;
+    }
+
+    static Element child(Element parent, String name) {
+        return children(parent, name).stream().findFirst().orElse(null);
+    }
+
+    static String text(Element parent, String name) {
+        Element child = child(parent, name);
+        return child == null ? "" : child.getTextContent().trim();
+    }
+
+    record Project(List<Path> sources, List<Path> classpath) {
     }
 }

@@ -15,9 +15,11 @@ java -jar target/codeatlas-0.1.0-SNAPSHOT.jar 'C:/projects/patients' GET '/patie
 
 每次命令重新读取当前工作区。分析使用 JDK 编译器的源码模型，在本机只读执行，注解处理器处于关闭状态。
 
-当前支持 Spring MVC 直接声明的映射，以及源码中可确定目标的项目内方法调用。重载按编译器解析的签名定位。候选实现展开、外部依赖解析和 Mapper XML 属于后续工单。项目依赖或生成代码缺失可能限制当前调用结果的覆盖率。
+当前支持 Spring MVC 直接声明的映射，以及源码中可确定目标的项目内方法调用。重载按编译器解析的签名定位。已识别的本机 JAR 或 JDK 方法显示为外部依赖终点，缺少调用所需类型时显示分析断点和缺失的类型。两种结果均附调用位置，其他分支继续追踪。
 
-模块发现基于 POM 的静态直接声明。当前扫描范围为顶层 `modules`，模块路径中的属性占位符会明确报错。Profile 中的模块激活、构建插件添加的源码目录和 Maven 有效依赖图留待后续支持。聚合源码中同一个全限定类型名重复出现时，查询会明确失败。
+分析从 `~/.m2/repository` 读取 POM 直接声明的 `compile` 和 `provided` JAR，版本可在当前 POM 中直接声明或引用同一 POM 的属性。使用其他本机仓库时，可在 `-jar` 前加 `'-Dmaven.repo.local=C:/maven-repository'`。聚合项目共用一轮分析的类路径，相同依赖声明多个版本时跳过该依赖。JAR 路径遵循 [Maven 仓库布局](https://maven.apache.org/repository/layout.html)。
+
+模块发现读取顶层 `modules`，模块路径中的属性占位符会明确报错。Profile 激活、构建插件添加的源码目录，以及由父 POM、BOM 或传递依赖决定的有效类路径留待后续支持。聚合源码中同一个全限定类型名重复出现时，查询会明确失败。
 
 ## 验收
 
@@ -39,4 +41,4 @@ CLI 验收通过临时 Maven 样例直接运行 JAR。使用以下命令完成�
 java -Dfile.encoding=UTF-8 -cp target/test-classes io.github.ahasirlong.codeatlas.CodeAtlasCliChecks target/codeatlas-0.1.0-SNAPSHOT.jar
 ```
 
-这些验收由独立入口执行，Maven 的 `test` 阶段仅负责编译验收代码。验收覆盖路由匹配、同模块与跨模块调用、重载签名、源码刷新、目标项目只读、模块导入失败、重复类型诊断以及深度和循环停止。
+这些验收由独立入口执行，Maven 的 `test` 阶段仅负责编译验收代码。验收覆盖路由匹配、同模块与跨模块调用、重载签名、源码刷新、目标项目只读、模块导入失败、重复类型诊断、深度与循环停止、外部依赖终点和缺失依赖断点。

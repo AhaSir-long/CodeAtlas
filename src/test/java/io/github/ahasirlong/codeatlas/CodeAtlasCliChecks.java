@@ -1,5 +1,6 @@
 package io.github.ahasirlong.codeatlas;
 
+import javax.tools.ToolProvider;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -10,6 +11,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
 import java.util.Base64;
+import java.util.jar.JarEntry;
+import java.util.jar.JarOutputStream;
 
 public final class CodeAtlasCliChecks {
 
@@ -23,7 +26,7 @@ public final class CodeAtlasCliChecks {
         Path jar = Path.of(args[0]).toAbsolutePath();
         List<String> checks = args.length == 1
                 ? List.of("same-module", "route-matching", "refresh-read-only", "cross-module", "module-errors",
-                        "conflicting-types", "depth-limit", "cycle-stop")
+                        "conflicting-types", "depth-limit", "cycle-stop", "dependency-boundaries")
                 : List.of(args[1]);
         for (String check : checks) {
             Path project = Files.createTempDirectory("codeatlas-cli-");
@@ -38,6 +41,7 @@ public final class CodeAtlasCliChecks {
                     case "conflicting-types" -> rejectsConflictingTypes(jar, project);
                     case "depth-limit" -> stopsAtDepthLimit(jar, project, packageDirectory);
                     case "cycle-stop" -> stopsAtCycle(jar, project, packageDirectory);
+                    case "dependency-boundaries" -> reportsDependencyBoundaries(jar, project, packageDirectory);
                     default -> throw new IllegalArgumentException("未知验收用例 " + check);
                 }
                 System.out.println("PASS " + check);
@@ -48,6 +52,152 @@ public final class CodeAtlasCliChecks {
                     }
                 }
             }
+        }
+    }
+
+    /**
+     * 用隔离的本机仓库验收外部终点、缺失依赖断点以及同一入口的其他分支。
+     */
+    private static void reportsDependencyBoundaries(Path jar, Path project, Path packageDirectory) throws Exception {
+        Files.writeString(project.resolve("pom.xml"), """
+                <project xmlns="http://maven.apache.org/POM/4.0.0">
+                    <modelVersion>4.0.0</modelVersion>
+                    <groupId>sample</groupId><artifactId>patients</artifactId><version>1.0</version>
+                    <properties><library.version>1.0</library.version></properties>
+                    <dependencies>
+                        <dependency>
+                            <groupId>fixture.external</groupId><artifactId>library</artifactId>
+                            <version>${library.version}</version><scope>provided</scope>
+                        </dependency>
+                        <dependency>
+                            <groupId>fixture.missing</groupId><artifactId>missing-api</artifactId><version>1.0</version>
+                        </dependency>
+                    </dependencies>
+                </project>
+                """);
+        writeLocalLibrary(project);
+        Path controller = packageDirectory.resolve("DependencyController.java");
+        Files.writeString(controller, """
+                package sample;
+                import fixture.external.Library;
+                import fixture.missing.MissingApi;
+                import org.springframework.web.bind.annotation.RestController;
+                import org.springframework.web.bind.annotation.GetMapping;
+                @RestController
+                class DependencyController {
+                    private final Library library = new Library();
+                    private MissingApi unavailable;
+                    @GetMapping("/dependencies")
+                    String entry(String id) {
+                        return library.render(id)
+                                + unavailable.read(id)
+                                + local();
+                    }
+                    String local() { return "local"; }
+                    @GetMapping("/bad-method")
+                    String wrong(String id) { return library.unknown(id); }
+                    @GetMapping("/missing-argument")
+                    String wrongArgument() { return overloaded(unavailable); }
+                    String overloaded(String id) { return id; }
+                    String overloaded(Integer id) { return "number"; }
+                    @GetMapping("/missing-class-file")
+                    Object linked() { return library.readDependent(); }
+                    private MissingApi[] unavailableArray;
+                    @GetMapping("/missing-array")
+                    String arrayArgument() { return overloadedArray(unavailableArray); }
+                    String overloadedArray(String[] id) { return "string"; }
+                    String overloadedArray(Integer[] id) { return "number"; }
+                    private java.util.List<MissingApi> unavailableList;
+                    @GetMapping("/missing-list")
+                    String listArgument() { return overloadedList(unavailableList); }
+                    String overloadedList(java.util.List<String> id) { return "string"; }
+                    String overloadedList(java.util.Collection<Integer> id) { return "number"; }
+                    @GetMapping("/hidden-literal")
+                    String hiddenLiteral() { return "fixture-private-value".substring(1).unknown(); }
+                }
+                """);
+        Path staticController = packageDirectory.resolve("StaticController.java");
+        Files.writeString(staticController, """
+                package sample;
+                import static fixture.missing.TextApi.format;
+                import org.springframework.web.bind.annotation.RestController;
+                import org.springframework.web.bind.annotation.GetMapping;
+                @RestController
+                class StaticController {
+                    @GetMapping("/missing-static-import")
+                    String entry(String id) { return format(id); }
+                }
+                """);
+
+        Map<String, String> before = snapshot(project);
+        String output = query(jar, project, "GET", "/dependencies");
+        requireLine(output, "  外部依赖终点", "fixture.external.Library#render(java.lang.String)",
+                "调用处 " + controller + ":12  追踪停止 目标位于外部依赖");
+        requireLine(output, "  分析断点", "unavailable.read",
+                "调用处 " + controller + ":13  追踪停止 缺失依赖类型 fixture.missing.MissingApi");
+        requireLine(output, "  已解析关系", "DependencyController#local()", controller + ":16");
+
+        String wrong = query(jar, project, "GET", "/bad-method");
+        requireLine(wrong, "  分析断点", "library.unknown",
+                "调用处 " + controller + ":18  追踪停止 无法解析调用目标");
+        String wrongArgument = query(jar, project, "GET", "/missing-argument");
+        requireLine(wrongArgument, "  分析断点", "overloaded",
+                "调用处 " + controller + ":20  追踪停止 缺失依赖类型 fixture.missing.MissingApi");
+        if (wrongArgument.contains("#overloaded(")) {
+            throw new AssertionError("缺失参数类型被错误地用于选择重载" + System.lineSeparator() + wrongArgument);
+        }
+        String missingClass = query(jar, project, "GET", "/missing-class-file");
+        requireLine(missingClass, "  分析断点", "library.readDependent",
+                "调用处 " + controller + ":24  追踪停止 缺失依赖类型 fixture.linked.LinkedValue");
+        String missingImport = query(jar, project, "GET", "/missing-static-import");
+        requireLine(missingImport, "  分析断点", "format",
+                "调用处 " + staticController + ":8  追踪停止 缺失依赖类型 fixture.missing.TextApi");
+        String array = query(jar, project, "GET", "/missing-array");
+        requireLine(array, "  分析断点", "overloadedArray",
+                "调用处 " + controller + ":27  追踪停止 缺失依赖类型 fixture.missing.MissingApi");
+        String list = query(jar, project, "GET", "/missing-list");
+        requireLine(list, "  分析断点", "overloadedList",
+                "调用处 " + controller + ":32  追踪停止 缺失依赖类型 fixture.missing.MissingApi");
+        if (array.contains("#overloadedArray(") || list.contains("#overloadedList(")) {
+            throw new AssertionError("复合类型缺失被错误地用于选择重载" + System.lineSeparator() + array + list);
+        }
+        String hiddenLiteral = query(jar, project, "GET", "/hidden-literal");
+        requireLine(hiddenLiteral, "  分析断点", "unknown", "调用处 " + controller + ":36");
+        requireLine(hiddenLiteral, "  外部依赖终点", "java.lang.String#substring(int)", controller + ":36");
+        if (hiddenLiteral.contains("fixture-private-value")) {
+            throw new AssertionError("分析断点输出了接收表达式中的字面量");
+        }
+        if (!before.equals(snapshot(project))) {
+            throw new AssertionError("依赖分析修改了目标项目或本机仓库内容");
+        }
+    }
+
+    /**
+     * 在临时 Maven 仓库中生成一个可供编译器解析签名的依赖 JAR。
+     */
+    private static void writeLocalLibrary(Path project) throws IOException {
+        Path build = Files.createDirectories(project.resolve("fixture-build"));
+        Path source = build.resolve("Library.java");
+        Files.writeString(source, """
+                package fixture.external;
+                public class Library {
+                    public String render(String value) { return value; }
+                    public fixture.linked.LinkedValue readDependent() { return null; }
+                }
+                """);
+        Path linked = build.resolve("LinkedValue.java");
+        Files.writeString(linked, "package fixture.linked; public class LinkedValue {}\n");
+        int exitCode = ToolProvider.getSystemJavaCompiler().run(null, null, null, "-proc:none",
+                "-d", build.toString(), source.toString(), linked.toString());
+        if (exitCode != 0) {
+            throw new AssertionError("依赖样例编译失败，退出码 " + exitCode);
+        }
+        Path artifact = Files.createDirectories(project.resolve("fixture-repository/fixture/external/library/1.0"));
+        try (var output = new JarOutputStream(Files.newOutputStream(artifact.resolve("library-1.0.jar")))) {
+            String classEntry = "fixture/external/Library.class";
+            output.putNextEntry(new JarEntry(classEntry));
+            Files.copy(build.resolve(classEntry), output);
+            output.closeEntry();
         }
     }
 
@@ -481,7 +631,8 @@ public final class CodeAtlasCliChecks {
     private static CommandResult invoke(Path jar, Path project, String httpMethod, String route, String... options)
             throws IOException, InterruptedException {
         Path java = Path.of(System.getProperty("java.home"), "bin", "java");
-        var command = new ArrayList<>(List.of(java.toString(), "-Dfile.encoding=UTF-8", "-jar",
+        var command = new ArrayList<>(List.of(java.toString(), "-Dfile.encoding=UTF-8",
+                "-Dmaven.repo.local=" + project.resolve("fixture-repository"), "-jar",
                 jar.toString(), project.toString(), httpMethod, route));
         command.addAll(List.of(options));
         Process process = new ProcessBuilder(command).redirectErrorStream(true).start();

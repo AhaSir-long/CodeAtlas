@@ -2,7 +2,9 @@ package io.github.ahasirlong.codeatlas;
 
 import com.sun.source.tree.ClassTree;
 import com.sun.source.tree.CompilationUnitTree;
+import com.sun.source.tree.IdentifierTree;
 import com.sun.source.tree.LambdaExpressionTree;
+import com.sun.source.tree.MemberSelectTree;
 import com.sun.source.tree.MethodInvocationTree;
 import com.sun.source.tree.MethodTree;
 import com.sun.source.tree.Tree;
@@ -13,6 +15,13 @@ import com.sun.source.util.Trees;
 
 import javax.lang.model.element.Element;
 import javax.lang.model.element.ElementKind;
+import javax.lang.model.element.VariableElement;
+import javax.lang.model.type.ArrayType;
+import javax.lang.model.type.DeclaredType;
+import javax.lang.model.type.ExecutableType;
+import javax.lang.model.type.TypeKind;
+import javax.lang.model.type.TypeMirror;
+import javax.lang.model.type.WildcardType;
 import javax.tools.Diagnostic;
 import javax.tools.DiagnosticCollector;
 import javax.tools.JavaCompiler;
@@ -51,8 +60,8 @@ final class ProjectTrace {
      */
     static boolean print(Path project, String httpMethod, String route, int maxDepth, PrintStream output)
             throws IOException {
-        List<Path> sources = MavenSources.collect(project);
-        if (sources.isEmpty()) {
+        MavenSources.Project projectSources = MavenSources.collect(project);
+        if (projectSources.sources().isEmpty()) {
             return false;
         }
 
@@ -62,12 +71,12 @@ final class ProjectTrace {
         }
         var diagnostics = new DiagnosticCollector<JavaFileObject>();
         try (var files = compiler.getStandardFileManager(diagnostics, Locale.getDefault(), StandardCharsets.UTF_8)) {
-            // 静态分析只读取显式提供的源码，且不执行目标项目的注解处理器。
-            files.setLocationFromPaths(StandardLocation.CLASS_PATH, List.of());
+            // 编译器只用源码和本机 JAR 解析符号，不执行目标项目的注解处理器。
+            files.setLocationFromPaths(StandardLocation.CLASS_PATH, projectSources.classpath());
             files.setLocationFromPaths(StandardLocation.SOURCE_PATH, List.of());
             var task = (JavacTask) compiler.getTask(null, files, diagnostics,
                     List.of("-proc:none", "-Xmaxerrs", Integer.toString(Integer.MAX_VALUE)), null,
-                    files.getJavaFileObjectsFromPaths(sources));
+                    files.getJavaFileObjectsFromPaths(projectSources.sources()));
             List<CompilationUnitTree> units = new ArrayList<>();
             task.parse().forEach(units::add);
             for (var diagnostic : diagnostics.getDiagnostics()) {
@@ -113,7 +122,7 @@ final class ProjectTrace {
             scanner.scan(unit, null);
         }
         for (TreePath entry : entries) {
-            output.printf("接口入口 %s  %s%n", methodName(entry), sourceLocation(entry));
+            output.printf("接口入口 %s  %s%n", methodName(trees.getElement(entry)), sourceLocation(entry));
             printCalls(entry, output);
         }
         return !entries.isEmpty();
@@ -141,8 +150,12 @@ final class ProjectTrace {
                 continue;
             }
             TreePath target = call.target();
+            if (target == null) {
+                output.printf("%s%s  调用处 %s  追踪停止 %s%n", indent, call.label(), call.location(), call.stopReason());
+                continue;
+            }
             boolean cycle = !currentBranch.add(target.getLeaf());
-            output.printf("%s已解析关系 %s  %s  调用处 %s%s%n", indent, methodName(target),
+            output.printf("%s%s  %s  调用处 %s%s%n", indent, call.label(),
                     sourceLocation(target), call.location(), cycle ? "  追踪停止 检测到循环" : "");
             if (!cycle) {
                 frames.push(new Frame(target, callsFrom(target).iterator()));
@@ -151,23 +164,35 @@ final class ProjectTrace {
     }
 
     /**
-     * 查找方法体内能定位到本次聚合项目源码实现的直接调用。
+     * 查找方法体中的直接调用，并标识外部终点和分析断点。
      */
     private List<Call> callsFrom(TreePath caller) {
         List<Call> calls = new ArrayList<>();
         new TreePathScanner<Void, Void>() {
             /**
-             * 从编译器取得实际匹配的方法声明，跳过证据不足的调用。
+             * 从编译器取得实际匹配的方法声明或停止追踪的证据。
              */
             @Override
             public Void visitMethodInvocation(MethodInvocationTree invocation, Void unused) {
                 TreePath callSite = getCurrentPath();
-                Element symbol = trees.getElement(new TreePath(callSite, invocation.getMethodSelect()));
-                if (symbol != null && symbol.getKind() == ElementKind.METHOD && !hasError(callSite)) {
+                TreePath selection = new TreePath(callSite, invocation.getMethodSelect());
+                Element symbol = trees.getElement(selection);
+                if (symbol != null && symbol.getKind() == ElementKind.CONSTRUCTOR) {
+                    return super.visitMethodInvocation(invocation, unused);
+                }
+                boolean resolved = symbol != null && symbol.getKind() == ElementKind.METHOD && !hasError(callSite);
+                String missing = missingDependency(selection, invocation, resolved);
+                if (resolved && missing == null) {
                     TreePath target = trees.getPath(symbol);
-                    if (target != null && target.getLeaf() instanceof MethodTree method && method.getBody() != null) {
-                        calls.add(new Call(target, sourceLocation(callSite)));
+                    if (target == null) {
+                        calls.add(new Call(null, sourceLocation(callSite), "外部依赖终点 " + methodName(symbol),
+                                "目标位于外部依赖"));
+                    } else if (target.getLeaf() instanceof MethodTree method && method.getBody() != null) {
+                        calls.add(new Call(target, sourceLocation(callSite), "已解析关系 " + methodName(symbol), null));
                     }
+                } else {
+                    calls.add(new Call(null, sourceLocation(callSite), "分析断点 " + unresolvedCallName(invocation),
+                            missing == null ? "无法解析调用目标" : "缺失依赖类型 " + missing));
                 }
                 return super.visitMethodInvocation(invocation, unused);
             }
@@ -203,10 +228,108 @@ final class ProjectTrace {
     }
 
     /**
+     * 显示调用的标识符，避免将复杂接收表达式中的字面量写入断点输出。
+     */
+    private static String unresolvedCallName(MethodInvocationTree invocation) {
+        var selection = invocation.getMethodSelect();
+        if (selection instanceof MemberSelectTree member && !(member.getExpression() instanceof IdentifierTree)) {
+            return member.getIdentifier().toString();
+        }
+        return selection.toString();
+    }
+
+    /**
+     * 识别调用无法获取的类文件或类型。实参类型缺失时，编译器的容错选择不能作为重载证据。
+     */
+    private String missingDependency(TreePath selection, MethodInvocationTree invocation, boolean resolved) {
+        if (selection.getLeaf() instanceof MemberSelectTree select) {
+            String missing = missingType(new TreePath(selection, select.getExpression()));
+            if (missing != null) {
+                return missing;
+            }
+        } else if (!resolved) {
+            CompilationUnitTree unit = selection.getCompilationUnit();
+            for (var imported : unit.getImports()) {
+                if (imported.isStatic() && imported.getQualifiedIdentifier() instanceof MemberSelectTree member
+                        && member.getIdentifier().contentEquals(selection.getLeaf().toString())) {
+                    String missing = missingType(TreePath.getPath(unit, member.getExpression()));
+                    if (missing != null) {
+                        return missing;
+                    }
+                }
+            }
+        }
+        for (var argument : invocation.getArguments()) {
+            String missing = missingType(new TreePath(selection.getParentPath(), argument));
+            if (missing != null) {
+                return missing;
+            }
+        }
+        if (trees.getTypeMirror(selection) instanceof ExecutableType signature) {
+            String missing = missingTypeName(signature.getReturnType());
+            if (missing != null) {
+                return missing;
+            }
+            for (TypeMirror parameter : signature.getParameterTypes()) {
+                missing = missingTypeName(parameter);
+                if (missing != null) {
+                    return missing;
+                }
+            }
+        }
+        return null;
+    }
+
+    /**
+     * 找出表达式所需但无法加载的类型，使用显式导入还原简单类名。
+     */
+    private String missingType(TreePath expression) {
+        String name = missingTypeName(trees.getTypeMirror(expression));
+        if (name == null) {
+            return null;
+        }
+        for (var imported : expression.getCompilationUnit().getImports()) {
+            String qualified = imported.getQualifiedIdentifier().toString();
+            if (!imported.isStatic() && qualified.endsWith("." + name)) {
+                return qualified;
+            }
+        }
+        return name.contains(".") || trees.getElement(expression) instanceof VariableElement ? name : null;
+    }
+
+    /**
+     * 查找直接或嵌套在数组和泛型中的缺失类型，排除编译器的占位类型。
+     */
+    private static String missingTypeName(TypeMirror type) {
+        if (type == null) {
+            return null;
+        }
+        if (type.getKind() == TypeKind.ERROR) {
+            String name = type.toString();
+            return name.startsWith("<") ? null : name;
+        }
+        if (type instanceof ArrayType array) {
+            return missingTypeName(array.getComponentType());
+        }
+        if (type instanceof WildcardType wildcard) {
+            TypeMirror bound = wildcard.getExtendsBound();
+            return missingTypeName(bound == null ? wildcard.getSuperBound() : bound);
+        }
+        if (type instanceof DeclaredType declared) {
+            for (TypeMirror argument : declared.getTypeArguments()) {
+                String missing = missingTypeName(argument);
+                if (missing != null) {
+                    return missing;
+                }
+            }
+        }
+        return null;
+    }
+
+    /**
      * 展示所属类型和方法签名，便于对应声明。
      */
-    private String methodName(TreePath path) {
-        Element method = trees.getElement(path);
+    private static String methodName(Element method) {
         return method.getEnclosingElement() + "#" + method;
     }
 
@@ -219,7 +342,7 @@ final class ProjectTrace {
         return Path.of(unit.getSourceFile().toUri()) + ":" + unit.getLineMap().getLineNumber(position);
     }
 
-    private record Call(TreePath target, String location) {
+    private record Call(TreePath target, String location, String label, String stopReason) {
     }
 
     private record Frame(TreePath method, Iterator<Call> calls) {
