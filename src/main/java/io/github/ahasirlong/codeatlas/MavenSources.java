@@ -21,13 +21,14 @@ final class MavenSources {
     }
 
     /**
-     * 按 POM 顶层 modules 声明收集聚合项目的主源码与本机编译依赖。
+     * 按 POM 顶层 modules 声明收集聚合项目的主源码、XML 资源与本机编译依赖。
      */
     static Project collect(Path project) throws IOException {
         var pending = new ArrayDeque<Path>();
         pending.add(project.resolve("pom.xml"));
         Set<Path> visited = new HashSet<>();
         Set<Path> sources = new HashSet<>();
+        Set<Path> xmlFiles = new HashSet<>();
         List<Element> projects = new ArrayList<>();
         while (!pending.isEmpty()) {
             Path pom = pending.removeFirst();
@@ -49,16 +50,22 @@ final class MavenSources {
                 pending.add(Files.isDirectory(child) ? child.resolve("pom.xml") : child);
             }
             Path sourceDirectory = pom.getParent().resolve("src/main/java");
-            if (Files.isDirectory(sourceDirectory)) {
-                try (var paths = Files.walk(sourceDirectory)) {
-                    for (Path path : paths.filter(path -> path.toString().endsWith(".java")
-                            && Files.isRegularFile(path)).toList()) {
-                        sources.add(path.toRealPath());
+            for (Path directory : List.of(sourceDirectory, pom.getParent().resolve("src/main/resources"))) {
+                if (Files.isDirectory(directory)) {
+                    try (var paths = Files.walk(directory)) {
+                        for (Path path : paths.filter(Files::isRegularFile).toList()) {
+                            if (directory.equals(sourceDirectory) && path.toString().endsWith(".java")) {
+                                sources.add(path.toRealPath());
+                            } else if (path.toString().endsWith(".xml")) {
+                                xmlFiles.add(path.toRealPath());
+                            }
+                        }
                     }
                 }
             }
         }
-        return new Project(sources.stream().sorted().toList(), MavenClasspath.collect(projects));
+        return new Project(sources.stream().sorted().toList(), MavenClasspath.collect(projects),
+                xmlFiles.stream().sorted().toList());
     }
 
     /**
@@ -106,6 +113,6 @@ final class MavenSources {
         return child == null ? "" : child.getTextContent().trim();
     }
 
-    record Project(List<Path> sources, List<Path> classpath) {
+    record Project(List<Path> sources, List<Path> classpath, List<Path> xmlFiles) {
     }
 }

@@ -1,6 +1,7 @@
 package io.github.ahasirlong.codeatlas;
 
 import javax.tools.ToolProvider;
+import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -26,7 +27,8 @@ public final class CodeAtlasCliChecks {
         Path jar = Path.of(args[0]).toAbsolutePath();
         List<String> checks = args.length == 1
                 ? List.of("same-module", "route-matching", "refresh-read-only", "cross-module", "module-errors",
-                        "conflicting-types", "depth-limit", "cycle-stop", "dependency-boundaries")
+                        "conflicting-types", "depth-limit", "cycle-stop", "dependency-boundaries", "mapper-xml",
+                        "inherited-mapper", "candidate-branches")
                 : List.of(args[1]);
         for (String check : checks) {
             Path project = Files.createTempDirectory("codeatlas-cli-");
@@ -42,6 +44,9 @@ public final class CodeAtlasCliChecks {
                     case "depth-limit" -> stopsAtDepthLimit(jar, project, packageDirectory);
                     case "cycle-stop" -> stopsAtCycle(jar, project, packageDirectory);
                     case "dependency-boundaries" -> reportsDependencyBoundaries(jar, project, packageDirectory);
+                    case "mapper-xml" -> tracesMapperXml(jar, project);
+                    case "inherited-mapper" -> tracesInheritedMapper(jar, project, packageDirectory);
+                    case "candidate-branches" -> CandidateBranchChecks.run(jar, project);
                     default -> throw new IllegalArgumentException("未知验收用例 " + check);
                 }
                 System.out.println("PASS " + check);
@@ -52,6 +57,247 @@ public final class CodeAtlasCliChecks {
                     }
                 }
             }
+        }
+    }
+
+    /**
+     * 验证本机框架 JAR 的继承方法保留具体 Mapper 证据，缺失依赖时不猜测调用目标。
+     */
+    private static void tracesInheritedMapper(Path jar, Path project, Path source) throws Exception {
+        Files.writeString(project.resolve("pom.xml"), """
+                <project><dependencies><dependency>
+                    <groupId>fixture</groupId><artifactId>mapper-api</artifactId><version>1.0</version>
+                </dependency></dependencies></project>
+                """);
+        Path build = Files.createDirectories(project.resolve("fixture-build"));
+        Path api = build.resolve("BaseMapper.java");
+        // 仅复现框架公开签名，不执行数据库行为，也不下载依赖。
+        Files.writeString(api, """
+                package com.baomidou.mybatisplus.core.mapper;
+                public interface BaseMapper<T> {
+                    T selectById(java.io.Serializable id);
+                    int insert(T entity);
+                    default int deleteById(java.io.Serializable id) { return 0; }
+                }
+                """);
+        int compiled = ToolProvider.getSystemJavaCompiler().run(null, null, null,
+                "-proc:none", "-d", build.toString(), api.toString());
+        if (compiled != 0) {
+            throw new AssertionError("Mapper 依赖样例编译失败 " + compiled);
+        }
+        Path repository = Files.createDirectories(project.resolve("fixture-repository/fixture/mapper-api/1.0"));
+        Path library = repository.resolve("mapper-api-1.0.jar");
+        try (var output = new JarOutputStream(Files.newOutputStream(library))) {
+            String entry = "com/baomidou/mybatisplus/core/mapper/BaseMapper.class";
+            output.putNextEntry(new JarEntry(entry));
+            Files.copy(build.resolve(entry), output);
+            output.closeEntry();
+        }
+        Path mapper = source.resolve("PatientMapper.java");
+        Files.writeString(mapper, """
+                package sample;
+                import com.baomidou.mybatisplus.core.mapper.BaseMapper;
+                public interface PatientMapper extends BaseMapper<String> {}
+                """);
+        Path controller = source.resolve("MapperController.java");
+        Files.writeString(controller, """
+                package sample;
+                import org.springframework.web.bind.annotation.RestController;
+                import org.springframework.web.bind.annotation.GetMapping;
+                @RestController
+                public class MapperController {
+                    private PatientMapper mapper;
+                    @GetMapping("/mapper")
+                    public String find(String id) {
+                        mapper.insert(id);
+                        mapper.deleteById(id);
+                        return mapper.selectById(id);
+                    }
+                }
+                """);
+        Map<String, String> before = snapshot(project);
+        String output = query(jar, project, "GET", "/mapper");
+        for (String method : List.of("insert(T)", "deleteById(java.io.Serializable)", "selectById(java.io.Serializable)")) {
+            requireLine(output, "  外部依赖终点", "BaseMapper#" + method, "具体 Mapper sample.PatientMapper");
+            requireLine(output, "  外部依赖终点", "BaseMapper#" + method, mapper + ":3");
+            requireLine(output, "  外部依赖终点", "BaseMapper#" + method, "追踪停止 目标位于外部依赖");
+        }
+        requireLine(output, "  外部依赖终点", "#selectById", "调用处 " + controller + ":11");
+        if (!before.equals(snapshot(project))) {
+            throw new AssertionError("继承方法分析修改了目标项目");
+        }
+        Path extraJar = project.resolve("extra-mapper-api.jar");
+        Files.move(library, extraJar);
+        Map<String, String> missingBefore = snapshot(project);
+        String missing = query(jar, project, "GET", "/mapper");
+        requireLine(missing, "  分析断点", "mapper.selectById", "缺失依赖类型 com.baomidou.mybatisplus.core.mapper.BaseMapper");
+        if (missing.contains("外部依赖终点") || !missingBefore.equals(snapshot(project))) {
+            throw new AssertionError("缺失框架依赖时误报终点或修改项目 " + missing);
+        }
+        String explicit = query(jar, project, "GET", "/mapper", "--classpath", extraJar.toString(), "--max-depth", "1");
+        requireLine(explicit, "  外部依赖终点", "#selectById", "具体 Mapper sample.PatientMapper");
+        String ordered = query(jar, project, "GET", "/mapper", "--max-depth", "1", "--classpath",
+                extraJar + File.pathSeparator + extraJar);
+        requireLine(ordered, "  外部依赖终点", "#selectById", "具体 Mapper sample.PatientMapper");
+        CommandResult invalid = invoke(jar, project, "GET", "/mapper", "--classpath", project.resolve("absent.jar").toString());
+        if (invalid.exitCode() == 0 || !invalid.output().contains("找不到本机 JAR")) {
+            throw new AssertionError("无效补充类路径未明确失败 " + invalid);
+        }
+        if (!missingBefore.equals(snapshot(project))) {
+            throw new AssertionError("补充类路径查询修改了目标项目或本机 JAR");
+        }
+    }
+
+    /**
+     * 从跨模块调用定位自定义 Mapper 声明和 XML 语句，核对源码位置及只读约束。
+     */
+    private static void tracesMapperXml(Path jar, Path project) throws Exception {
+        Files.writeString(project.resolve("pom.xml"), """
+                <project><modules><module>web</module><module>store</module></modules></project>
+                """);
+        Path web = Files.createDirectories(project.resolve("web"));
+        Path controller = createMavenModule(web, "web", "store").resolve("RecordController.java");
+        Files.writeString(controller, """
+                package sample;
+                import org.springframework.web.bind.annotation.GetMapping;
+                import org.springframework.web.bind.annotation.RestController;
+                @RestController
+                public class RecordController {
+                    private RecordService service;
+                    @GetMapping("/records/{id}")
+                    public String find(String id) { return service.find(id); }
+                }
+                """);
+        Path store = Files.createDirectories(project.resolve("store"));
+        Path source = createMavenModule(store, "store", null);
+        Path service = source.resolve("RecordService.java");
+        Files.writeString(service, """
+                package sample;
+                public class RecordService {
+                    private RecordMapper mapper;
+                    public String find(String id) { return mapper.find(id); }
+                }
+                """);
+        Path mapper = source.resolve("RecordMapper.java");
+        Files.writeString(mapper, """
+                package sample;
+                public interface RecordMapper {
+                    String find(String id);
+                }
+                """);
+        Path resources = Files.createDirectories(web.resolve("src/main/resources/mappers"));
+        Path xml = resources.resolve("RecordMapper.xml");
+        String mapping = """
+                <?xml version="1.0" encoding="UTF-8"?>
+                <!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+                    "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+                <mapper namespace="sample.RecordMapper">
+                    <select
+                        id="find" resultType="string">
+                        SELECT 'record'
+                    </select>
+                </mapper>
+                """;
+        Files.writeString(xml, mapping);
+        Map<String, String> before = snapshot(project);
+        String output = query(jar, project, "GET", "/records/{id}");
+        requireLine(output, "接口入口", "sample.RecordController#find(java.lang.String)", controller + ":7");
+        requireLine(output, "  已解析关系", "sample.RecordService#find(java.lang.String)", service + ":4");
+        requireLine(output, "    已解析关系", "sample.RecordMapper#find(java.lang.String)", mapper + ":3");
+        requireLine(output, "    已解析关系", "sample.RecordMapper#find(java.lang.String)", "调用处 " + service + ":4");
+        requireLine(output, "      Mapper 映射", "sample.RecordMapper#find", xml + ":5");
+        requireLine(output, "耗时", "扫描", "查询");
+        if (!before.equals(snapshot(project))) {
+            throw new AssertionError("Mapper XML 分析修改了目标项目内容");
+        }
+
+        Files.writeString(mapper, Files.readString(mapper).replace("String find(String id);", """
+                String find(String id);
+                    int insert(String id);
+                    int update(String id);
+                    int delete(String id);"""));
+        Files.writeString(service, Files.readString(service).replace("return mapper.find(id);",
+                "mapper.insert(id); mapper.update(id); mapper.delete(id); return mapper.find(id);"));
+        Files.writeString(xml, """
+                <mapper namespace="sample.RecordMapper">
+                    <!-- <select id="find">not a statement</select> -->
+                    <sql id="find">not a statement</sql>
+                    <select id="find">SELECT 1</select>
+                    <insert id="insert">INSERT INTO records VALUES (1)</insert>
+                    <update id="update">UPDATE records SET id = 2</update>
+                    <delete id="delete">DELETE FROM records</delete>
+                </mapper>
+                """);
+        Path wrong = resources.resolve("OtherMapper.xml");
+        Files.writeString(wrong, mapping.replace("sample.RecordMapper", "other.RecordMapper"));
+        for (String ignored : List.of("unlisted/src/main/resources", "web/src/test/resources", "store/target/classes")) {
+            Path directory = Files.createDirectories(project.resolve(ignored));
+            Files.writeString(directory.resolve("Invalid.xml"), "<mapper this is invalid");
+        }
+        String statements = query(jar, project, "GET", "/records/{id}");
+        requireLine(statements, "      Mapper 映射", "#find", xml + ":4");
+        requireLine(statements, "      Mapper 映射", "#insert", xml + ":5");
+        requireLine(statements, "      Mapper 映射", "#update", xml + ":6");
+        requireLine(statements, "      Mapper 映射", "#delete", xml + ":7");
+        if (statements.contains("OtherMapper.xml") || statements.contains("映射不唯一")) {
+            throw new AssertionError("匹配了错误 namespace、注释或 SQL 片段 " + statements);
+        }
+        String limited = query(jar, project, "GET", "/records/{id}", "--max-depth", "1");
+        if (limited.contains("Mapper 映射")) {
+            throw new AssertionError("越过深度上限输出 Mapper 映射 " + limited);
+        }
+
+        String qualified = mapping.replace("id=\"find\"", "id=\"sample.RecordMapper.find\"");
+        Files.writeString(xml, qualified);
+        requireLine(query(jar, project, "GET", "/records/{id}"), "      Mapper 映射", "#find", xml + ":5");
+
+        // 同一语句出现多个声明时不能任选一个，保留各自可回查的位置。
+        Path duplicate = source.resolve("Duplicate.xml");
+        Files.writeString(duplicate, mapping);
+        String ambiguous = query(jar, project, "GET", "/records/{id}");
+        requireLine(ambiguous, "      分析断点", "#find", "Mapper XML 映射不唯一");
+        requireLine(ambiguous, "        XML 声明", "", xml + ":5");
+        requireLine(ambiguous, "        XML 声明", "", duplicate + ":5");
+        if (ambiguous.lines().anyMatch(line -> line.contains("Mapper 映射") && line.contains("#find"))) {
+            throw new AssertionError("重复语句被错误地标为明确映射 " + ambiguous);
+        }
+        Files.delete(duplicate);
+        Files.writeString(xml, mapping.replace("id=\"find\"", "id=\"find\" databaseId=\"mysql\""));
+        requireLine(query(jar, project, "GET", "/records/{id}"), "      分析断点", "#find", "databaseId");
+
+        Files.writeString(xml, mapping.replace("id=\"find\"", "id=\"different\""));
+        String missing = query(jar, project, "GET", "/records/{id}");
+        requireLine(missing, "    已解析关系", "#find", mapper + ":3");
+        requireLine(missing, "      分析断点", "#find", "未找到明确 Mapper XML 映射");
+
+        // XML 放在 Java 主源码目录、带 BOM 和 CRLF 时，下一次查询仍使用当前内容。
+        Files.delete(xml);
+        Files.writeString(duplicate, "\uFEFF" + mapping.replace("\n", "\r\n"));
+        requireLine(query(jar, project, "GET", "/records/{id}"), "      Mapper 映射", "#find", duplicate + ":5");
+
+        Path entity = project.resolve("private-entity.xml");
+        Files.writeString(entity, "<select id=\"find\">PRIVATE_ENTITY_MARKER</select>");
+        Files.writeString(duplicate, """
+                <!DOCTYPE mapper [<!ENTITY local SYSTEM "%s">]>
+                <mapper namespace="sample.RecordMapper">&local;</mapper>
+                """.formatted(entity.toUri()));
+        Map<String, String> unsafeBefore = snapshot(project);
+        CommandResult unsafe = invoke(jar, project, "GET", "/records/{id}");
+        if (unsafe.exitCode() == 0 || !unsafe.output().contains("无法安全解析 XML")
+                || unsafe.output().contains("PRIVATE_ENTITY_MARKER")) {
+            throw new AssertionError("XML 实体没有安全拒绝 " + unsafe);
+        }
+        if (!unsafeBefore.equals(snapshot(project))) {
+            throw new AssertionError("实体引用查询修改了目标项目内容");
+        }
+        Files.writeString(duplicate, "<mapper namespace=\"sample.RecordMapper\"><select id=\"find\">");
+        Map<String, String> malformedBefore = snapshot(project);
+        CommandResult malformed = invoke(jar, project, "GET", "/records/{id}");
+        if (malformed.exitCode() == 0 || !malformed.output().contains(duplicate + ":1")) {
+            throw new AssertionError("损坏 XML 没有报告文件与行号 " + malformed);
+        }
+        if (!malformedBefore.equals(snapshot(project))) {
+            throw new AssertionError("失败的 XML 查询修改了目标项目内容");
         }
     }
 
@@ -408,7 +654,7 @@ public final class CodeAtlasCliChecks {
     /**
      * 创建带实际模块坐标及可选内部依赖的 Maven 子模块。
      */
-    private static Path createMavenModule(Path project, String artifactId, String dependency) throws IOException {
+    static Path createMavenModule(Path project, String artifactId, String dependency) throws IOException {
         String dependencyXml = dependency == null ? "" : """
                 <dependencies><dependency>
                     <groupId>sample</groupId><artifactId>%s</artifactId><version>1.0</version>
@@ -492,7 +738,7 @@ public final class CodeAtlasCliChecks {
     /**
      * 记录目标项目的目录和文件内容，以发现分析产生的新增、删除和修改。
      */
-    private static Map<String, String> snapshot(Path project) throws IOException {
+    static Map<String, String> snapshot(Path project) throws IOException {
         Map<String, String> contents = new TreeMap<>();
         try (var paths = Files.walk(project)) {
             for (Path path : paths.toList()) {
@@ -616,7 +862,7 @@ public final class CodeAtlasCliChecks {
     /**
      * 通过正常的 JAR 入口执行一次查询并读取结果。
      */
-    private static String query(Path jar, Path project, String httpMethod, String route, String... options)
+    static String query(Path jar, Path project, String httpMethod, String route, String... options)
             throws IOException, InterruptedException {
         CommandResult result = invoke(jar, project, httpMethod, route, options);
         if (result.exitCode() != 0) {
@@ -644,7 +890,7 @@ public final class CodeAtlasCliChecks {
     /**
      * 核对同一输出行中的关系类型、方法和源码位置。
      */
-    private static void requireLine(String output, String prefix, String method, String location) {
+    static void requireLine(String output, String prefix, String method, String location) {
         if (output.lines().noneMatch(line -> line.startsWith(prefix)
                 && line.contains(method) && line.contains(location))) {
             throw new AssertionError("找不到 " + prefix + " " + method + " " + location
